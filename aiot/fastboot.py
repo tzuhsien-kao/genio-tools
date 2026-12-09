@@ -16,7 +16,23 @@ class Fastboot:
         self.dry_run = dry_run
         self.daemon = daemon
         self.bin = 'fastboot'
+        self.force_supported = None
         self.parser = FlashLogParser()
+
+    def _flash_options(self):
+        # Add --force if supported by fastboot executable.
+        if self.force_supported is None:
+            try:
+                result = subprocess.run([self.bin, "--help"],
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT,
+                                        text=True, errors='replace',
+                                        timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                # Probe again on the next flash, e.g. if it timed out.
+                return []
+            self.force_supported = '--force' in result.stdout
+        return ["--force"] if self.force_supported else []
 
     def _run_command(self, command):
         # Helper method to run a fastboot command.
@@ -72,6 +88,7 @@ class Fastboot:
         command = [self.bin]
         if fastboot_sn:
             command += ["-s", fastboot_sn]
+        command += self._flash_options()
         command += ["flash", partition, filename]
 
         if self.daemon:
