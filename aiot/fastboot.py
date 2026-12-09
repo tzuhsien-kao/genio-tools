@@ -34,6 +34,19 @@ class Fastboot:
             self.force_supported = '--force' in result.stdout
         return ["--force"] if self.force_supported else []
 
+    def version(self):
+        # Return the output of 'fastboot --version' as a single line.
+        try:
+            result = subprocess.run([self.bin, "--version"],
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    text=True, errors='replace',
+                                    timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"fastboot version unknown: {e}"
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        return ", ".join(line for line in lines if line)
+
     def _run_command(self, command):
         # Helper method to run a fastboot command.
         if self.dry_run:

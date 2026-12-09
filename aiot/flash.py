@@ -190,6 +190,8 @@ class Flash:
             self.flash(args.targets)
             return
 
+        self.logger.info(self.fastboot.version())
+
         result = {"action": "", "error": ""}
 
         try:
