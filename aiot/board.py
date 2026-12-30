@@ -28,7 +28,10 @@ if platform.system() == 'Windows':
     -----------------------
 
     `genio-board list`
-        shows the SERIAL of all the connected FTDI chips
+        shows the SERIAL, COM port and description of all the connected FTDI chips
+
+    `genio-board list --serial-only`
+        shows only the SERIAL of all the connected FTDI chips, one per line
 
     `genio-board -s SERIAL program-ftdi`
         must be called at least once to properly program the FTDI chip of the Genio/Pumpkin
@@ -82,8 +85,9 @@ def main():
     )
 
     list_parser = subparsers.add_parser('list',
-                                        help = "List the serial number in EEPROM of all connected FTDI chips."
+                                        help = "List all connected FTDI chips. On Windows, show their serial number, COM port and description."
     )
+    list_parser.add_argument('--serial-only', action='store_true', help="Only print the serial numbers, one per line.")
 
     ftdi_parser = subparsers.add_parser('program-ftdi',
                                         help = "Program the FTDI EEPROM, such as serial, product name, and configure the CBUS(GPIO) settings used by reset, download, and power commands."
@@ -122,7 +126,12 @@ def main():
                 logger.error("'list' command is not supported on macOS.")
                 sys.exit(-1)
             ftdi = aiot.FtdiControl(args.serial)
-            ftdi.print_device_list()
+            if args.serial_only:
+                for serial, _, _ in ftdi.list_devices():
+                    if serial:
+                        print(serial)
+            else:
+                ftdi.print_device_list()
         elif args.command == 'program-ftdi':
             if platform.system() == 'Darwin':
                 logger.error("'program-ftdi' command is not supported on macOS.")

@@ -21,6 +21,7 @@
 import ctypes
 import logging
 import time
+import winreg
 from enum import IntEnum
 
 # It is possible that FTDI driver DLL is not installed.
@@ -117,6 +118,39 @@ def _load_d2xx():
 def _is_valid_string(s):
     return len(s) > 0 and all(0x20 <= b <= 0x7e for b in s)
 
+_FT_FLAGS_OPENED = 0x1
+_CM_GETIDLIST_FILTER_ENUMERATOR = 0x1
+_CM_GETIDLIST_FILTER_PRESENT = 0x100
+
+def _present_ftdi_ports():
+    '''
+    Map the instance names, i.e. serial and interface letter, of present
+    FTDIBUS devices to their COM port names, or None if unknown.
+
+    Unlike FT_GetComPortNumber, this does not open the device. It also finds
+    devices opened by other processes, whose serial D2XX does not report.
+    '''
+    cfgmgr = ctypes.WinDLL('cfgmgr32')
+    flags = _CM_GETIDLIST_FILTER_ENUMERATOR | _CM_GETIDLIST_FILTER_PRESENT
+    size = ctypes.c_ulong()
+    if cfgmgr.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "FTDIBUS", flags) != 0:
+        return {}
+    buf = ctypes.create_unicode_buffer(size.value)
+    if cfgmgr.CM_Get_Device_ID_ListW("FTDIBUS", buf, size, flags) != 0:
+        return {}
+
+    ports = {}
+    # Device IDs are like "FTDIBUS\VID_0403+PID_6001+<serial>A\0000"
+    for device_id in filter(None, buf[:size.value].split('\0')):
+        name = device_id.split('\\')[1].split('+', 2)[-1]
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                rf"SYSTEM\CurrentControlSet\Enum\{device_id}\Device Parameters") as params:
+                ports[name] = winreg.QueryValueEx(params, "PortName")[0]
+        except OSError:
+            ports[name] = None
+    return ports
+
 def _call_d2xx(func, *args):
     status = func(*args)
     if status != 0:
@@ -156,14 +190,52 @@ class FtdiControl:
 
     def print_device_list(self):
         '''
-        Print a list of iSerial of all found FTDI devices to STDOUT
+        Print a table of serial, COM port and description of all found FTDI devices to STDOUT
         '''
-        if not ftd:
+        devices = self.list_devices()
+        if not devices:
+            self.logger.info("No FTDI device found")
             return
 
-        ftd.createDeviceInfoList()
-        for serial in ftd.listDevices():
-            print(str(serial, 'utf-8'))
+        def printable(s):
+            return ''.join(c if c.isprintable() else '?' for c in s)
+
+        rows = [('SERIAL', 'PORT', 'DESCRIPTION')]
+        rows += [(printable(s) or '-', p or '-', printable(d)) for s, p, d in devices]
+        widths = [max(len(r[i]) for r in rows) for i in range(2)]
+        for serial, port, description in rows:
+            print(f"{serial:<{widths[0]}}  {port:<{widths[1]}}  {description}".rstrip())
+
+    def list_devices(self):
+        '''
+        Return a list of (serial, COM port, description) of all found FTDI devices.
+        The COM port is None if it is unknown.
+        '''
+        if not ftd:
+            return []
+
+        ports = _present_ftdi_ports()
+        devices = []
+        in_use = 0
+        for i in range(ftd.createDeviceInfoList()):
+            d = ftd.getDeviceInfoDetail(i, update = False)
+            serial = d['serial'].decode('utf-8', errors = 'replace')
+            if not serial and d['flags'] & _FT_FLAGS_OPENED:
+                # Opened by another process, D2XX does not report its serial
+                in_use += 1
+                continue
+            # FTDIBUS appends the interface letter to the serial
+            name = serial + 'A' if serial + 'A' in ports else serial
+            devices.append((serial, ports.pop(name, None),
+                            d['description'].decode('utf-8', errors = 'replace')))
+
+        # Leftover devices are the ones in use. Skip the instance names that
+        # Windows generates for devices without a serial, e.g. "5&30244b90&0&4".
+        for name, port in ports.items():
+            if in_use and '&' not in name:
+                devices.append((name[:-1] if name.endswith('A') else name, port, '(in use)'))
+                in_use -= 1
+        return devices
 
     def config_cbus_iomode(self, eeprom, bus_pin):
         setattr(eeprom, f'Cbus{bus_pin}', FT232R_CBUS_OPTIONS.FT_232R_CBUS_IOMODE)
