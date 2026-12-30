@@ -34,7 +34,8 @@ class FtdiControl:
 
         return dev[0]
 
-    def program(self, product_name, reset_gpio, download_gpio, power_gpio, new_serial = None):
+    def program(self, product_name, reset_gpio, download_gpio, power_gpio, new_serial = None,
+                dry_run = False):
         device = self.find_device(self.serial)
 
         eeprom = pyftdi.eeprom.FtdiEeprom()
@@ -58,7 +59,10 @@ class FtdiControl:
             # eeprom.set_serial_number(new_serial)
             self.logger.error("Setting FTDI serial number is not supported")
 
-        eeprom.commit(dry_run = False)
+        eeprom.commit(dry_run = dry_run)
+        if dry_run:
+            self.logger.info("Dry run, EEPROM not programmed")
+            return
         eeprom.reset_device()
 
         self.logger.info("FTDI device programmed successfully")

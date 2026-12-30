@@ -18,6 +18,7 @@
 # to program the FTDI eeprom:
 # https://www.ftdichip.com/old2020/Support/Utilities.htm#FT_PROG
 
+import ctypes
 import logging
 import time
 from enum import IntEnum
@@ -53,6 +54,77 @@ def get_model(t):
         return ftd.defines.Device(t).name
     else:
         return ""
+
+# FT_EEPROM_HEADER and FT_EEPROM_232R from ftd2xx.h.
+#
+# We use FT_EEPROM_Read/FT_EEPROM_Program instead of the legacy
+# FT_EE_Read/FT_EE_Program (ftd2xx eeRead()/eeProgram()). With the 64-bit
+# D2XX 3.2.16, FT_EE_Program writes an empty Manufacturer and a garbage
+# Description into FT232R EEPROMs even when given valid strings, and
+# FT_EE_Read crashes with an access violation on some factory-fresh chips.
+class _EepromHeader(ctypes.Structure):
+    _fields_ = [
+        ("deviceType", ctypes.c_ulong),
+        ("VendorId", ctypes.c_ushort),
+        ("ProductId", ctypes.c_ushort),
+        ("SerNumEnable", ctypes.c_ubyte),
+        ("MaxPower", ctypes.c_ushort),
+        ("SelfPowered", ctypes.c_ubyte),
+        ("RemoteWakeup", ctypes.c_ubyte),
+        ("PullDownEnable", ctypes.c_ubyte),
+    ]
+
+class _Eeprom232R(ctypes.Structure):
+    _fields_ = [
+        ("common", _EepromHeader),
+        ("IsHighCurrent", ctypes.c_ubyte),
+        ("UseExtOsc", ctypes.c_ubyte),
+        ("InvertTXD", ctypes.c_ubyte),
+        ("InvertRXD", ctypes.c_ubyte),
+        ("InvertRTS", ctypes.c_ubyte),
+        ("InvertCTS", ctypes.c_ubyte),
+        ("InvertDTR", ctypes.c_ubyte),
+        ("InvertDSR", ctypes.c_ubyte),
+        ("InvertDCD", ctypes.c_ubyte),
+        ("InvertRI", ctypes.c_ubyte),
+        ("Cbus0", ctypes.c_ubyte),
+        ("Cbus1", ctypes.c_ubyte),
+        ("Cbus2", ctypes.c_ubyte),
+        ("Cbus3", ctypes.c_ubyte),
+        ("Cbus4", ctypes.c_ubyte),
+        ("DriverType", ctypes.c_ubyte),
+    ]
+
+_FT_DEVICE_232R = 5
+_STRING_SIZE = 64
+# FT232R factory defaults, used to replace strings that an earlier
+# genio-board version corrupted
+_DEFAULT_STRINGS = {
+    'Manufacturer': 'FTDI',
+    'Description': 'FT232R USB UART',
+}
+
+def _load_d2xx():
+    # Same DLL names and order as the ftd2xx package; returns the
+    # module already loaded by ftd2xx.
+    for name in ("ftd2xx64.dll", "ftd2xx.dll"):
+        try:
+            return ctypes.WinDLL(name)
+        except OSError:
+            continue
+    raise RuntimeError("FTDI D2xx library not found")
+
+def _is_valid_string(s):
+    return len(s) > 0 and all(0x20 <= b <= 0x7e for b in s)
+
+def _call_d2xx(func, *args):
+    status = func(*args)
+    if status != 0:
+        try:
+            name = ftd.defines.Status(status).name
+        except ValueError:
+            name = str(status)
+        raise RuntimeError(f"{func.__name__} failed: {name}")
 
 class FtdiControl:
     def __init__(self, serial = None):
@@ -96,21 +168,74 @@ class FtdiControl:
     def config_cbus_iomode(self, eeprom, bus_pin):
         setattr(eeprom, f'Cbus{bus_pin}', FT232R_CBUS_OPTIONS.FT_232R_CBUS_IOMODE)
 
-    def program(self, product_name, reset_gpio, download_gpio, power_gpio, new_serial = None):
+    def _eeprom_read(self, lib, device):
+        eeprom = _Eeprom232R()
+        eeprom.common.deviceType = _FT_DEVICE_232R
+        bufs = {k: ctypes.create_string_buffer(_STRING_SIZE)
+                for k in ('Manufacturer', 'ManufacturerId', 'Description', 'SerialNumber')}
+        _call_d2xx(lib.FT_EEPROM_Read, device.handle, ctypes.byref(eeprom),
+                   ctypes.sizeof(eeprom), *bufs.values())
+        return eeprom, {k: b.value for k, b in bufs.items()}
+
+    def _eeprom_program(self, lib, device, eeprom, strings):
+        bufs = [ctypes.create_string_buffer(strings[k], _STRING_SIZE)
+                for k in ('Manufacturer', 'ManufacturerId', 'Description', 'SerialNumber')]
+        _call_d2xx(lib.FT_EEPROM_Program, device.handle, ctypes.byref(eeprom),
+                   ctypes.sizeof(eeprom), *bufs)
+
+    def program(self, product_name, reset_gpio, download_gpio, power_gpio, new_serial = None,
+                dry_run = False):
         device = self.find_device(self.serial)
+        try:
+            self._program(device, reset_gpio, download_gpio, power_gpio, new_serial, dry_run)
+        except Exception:
+            device.close()
+            raise
 
-        eeprom = device.eeRead()
+    def _program(self, device, reset_gpio, download_gpio, power_gpio, new_serial, dry_run):
+        lib = _load_d2xx()
 
-        # HighDrive IO is required to drive Genio 350 EVK reset pin
-        eeprom.HighDriveIOs = 1
+        eeprom, strings = self._eeprom_read(lib, device)
+        self.logger.info(f"Current EEPROM strings: {strings}")
+
+        # Never write back strings that are not plain ASCII, such as
+        # the garbage left by earlier genio-board versions.
+        for k, default in _DEFAULT_STRINGS.items():
+            if not _is_valid_string(strings[k]):
+                self.logger.warning(f"Invalid {k} {strings[k]!r} in EEPROM, replacing with {default!r}")
+                strings[k] = default.encode('ascii')
 
         if new_serial:
-            eeprom.SerialNumber = new_serial.encode('utf-8')
+            strings['SerialNumber'] = new_serial.encode('ascii')
+        if not _is_valid_string(strings['SerialNumber']):
+            raise RuntimeError(f"Invalid serial number {strings['SerialNumber']!r}, use '--ftdi-serial' to set a new one")
+        # D2XX derives ManufacturerId from the serial number prefix
+        strings['ManufacturerId'] = strings['SerialNumber'][:2]
+
+        # HighDrive IO is required to drive Genio 350 EVK reset pin
+        eeprom.IsHighCurrent = 1
 
         for pin in (reset_gpio, download_gpio, power_gpio):
             self.config_cbus_iomode(eeprom, pin)
 
-        device.eeProgram(eeprom)
+        self.logger.info(f"New EEPROM strings: {strings}")
+        if dry_run:
+            device.close()
+            self.logger.info("Dry run, EEPROM not programmed")
+            return
+
+        self._eeprom_program(lib, device, eeprom, strings)
+
+        readback, readback_strings = self._eeprom_read(lib, device)
+        mismatches = [k for k in ('Manufacturer', 'Description', 'SerialNumber')
+                      if readback_strings[k] != strings[k]]
+        mismatches += [n for n, _ in _EepromHeader._fields_
+                       if getattr(readback.common, n) != getattr(eeprom.common, n)]
+        mismatches += [n for n, _ in _Eeprom232R._fields_[1:]
+                       if getattr(readback, n) != getattr(eeprom, n)]
+        if mismatches:
+            raise RuntimeError(f"EEPROM verification failed on {mismatches}, read back {readback_strings}")
+
         # reset & cycle port is required for
         # FTD driver to update the new serial number
         device.resetDevice()
