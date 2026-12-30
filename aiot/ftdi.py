@@ -12,7 +12,16 @@ class FtdiControl:
         self.serial = serial
 
     def print_device_list(self):
+        # Keep the pyftdi URL output, other tools may depend on it
         pyftdi.ftdi.Ftdi.show_devices()
+
+    def list_devices(self):
+        '''
+        Return a list of (serial, port, description) of all found FTDI devices.
+        The port is not reported on Linux and is always None.
+        '''
+        return [(desc.sn or '', None, desc.description or '')
+                for desc, _ in pyftdi.ftdi.Ftdi.list_devices()]
 
     def find_device(self, serial = None):
         if serial:
