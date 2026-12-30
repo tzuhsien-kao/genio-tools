@@ -90,6 +90,7 @@ def main():
     )
     ftdi_parser.add_argument('--ftdi-product-name', type=str, default='undefined', help="Currently no effect.")
     ftdi_parser.add_argument('--ftdi-serial', '--set-serial', type=str, default=None, help="Update the serial number in eeprom.")
+    ftdi_parser.add_argument('--dry-run', action='store_true', help="Read the EEPROM and show the changes without programming it.")
 
     board_parsers = [
         ftdi_parser,
@@ -129,7 +130,8 @@ def main():
             ftdi = aiot.FtdiControl(args.serial)
             ftdi.program(args.ftdi_product_name, args.gpio_reset,
                          args.gpio_download, args.gpio_power,
-                         new_serial = args.ftdi_serial)
+                         new_serial = args.ftdi_serial,
+                         dry_run = args.dry_run)
         else:
             args.func(args)
         sys.exit(0)

@@ -183,15 +183,16 @@ class FtdiControl:
         _call_d2xx(lib.FT_EEPROM_Program, device.handle, ctypes.byref(eeprom),
                    ctypes.sizeof(eeprom), *bufs)
 
-    def program(self, product_name, reset_gpio, download_gpio, power_gpio, new_serial = None):
+    def program(self, product_name, reset_gpio, download_gpio, power_gpio, new_serial = None,
+                dry_run = False):
         device = self.find_device(self.serial)
         try:
-            self._program(device, reset_gpio, download_gpio, power_gpio, new_serial)
+            self._program(device, reset_gpio, download_gpio, power_gpio, new_serial, dry_run)
         except Exception:
             device.close()
             raise
 
-    def _program(self, device, reset_gpio, download_gpio, power_gpio, new_serial):
+    def _program(self, device, reset_gpio, download_gpio, power_gpio, new_serial, dry_run):
         lib = _load_d2xx()
 
         eeprom, strings = self._eeprom_read(lib, device)
@@ -218,6 +219,10 @@ class FtdiControl:
             self.config_cbus_iomode(eeprom, pin)
 
         self.logger.info(f"New EEPROM strings: {strings}")
+        if dry_run:
+            device.close()
+            self.logger.info("Dry run, EEPROM not programmed")
+            return
 
         self._eeprom_program(lib, device, eeprom, strings)
 
