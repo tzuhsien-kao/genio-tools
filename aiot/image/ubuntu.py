@@ -55,7 +55,10 @@ class UbuntuImage:
                 self.logger.error("No MBR_EMMC_UBUNTU found")
                 sys.exit(-errno.ENOENT)
 
-        if not os.path.exists(f"{self.path}/u-boot-initial-env"):
+        # Only needed to generate u-boot-env.bin, flashed to the U-Boot
+        # environment partition
+        if any(p in self.partitions for p in UBOOT_ENV_PARTITIONS) and \
+           not os.path.exists(f"{self.path}/u-boot-initial-env"):
             self.logger.error("No u-boot-initial-env found")
             sys.exit(-errno.ENOENT)
 
